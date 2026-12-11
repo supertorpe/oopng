@@ -30,6 +30,23 @@ enum BatchMsg {
     Finished,
 }
 
+#[derive(Clone)]
+struct UpdateReleaseState {
+    version: String,
+    download_url: String,
+    asset: Option<String>,
+}
+
+enum UpdateMsg {
+    Checked {
+        result: Result<crate::update::Outcome, String>,
+        checked: String,
+    },
+    Installed {
+        result: Result<String, String>,
+    },
+}
+
 pub struct PngooApp {
     rows: Vec<RowState>,
     output_dir: String,
@@ -52,6 +69,14 @@ pub struct PngooApp {
     overwrite_confirmed: bool,
     show_about: bool,
     backup_before_overwrite: bool,
+    show_update: bool,
+    update_checking: bool,
+    update_installing: bool,
+    update_rx: Option<Receiver<UpdateMsg>>,
+    update_status: String,
+    update_checked: String,
+    update_release: Option<UpdateReleaseState>,
+    update_confirm_install: bool,
 }
 
 impl Default for PngooApp {
@@ -88,6 +113,14 @@ impl PngooApp {
             overwrite_confirmed: false,
             show_about: false,
             backup_before_overwrite: s.backup_before_overwrite,
+            show_update: false,
+            update_checking: false,
+            update_installing: false,
+            update_rx: None,
+            update_status: "Not checked yet.".to_string(),
+            update_checked: String::new(),
+            update_release: None,
+            update_confirm_install: false,
         }
     }
 }
@@ -320,6 +353,128 @@ impl PngooApp {
 
     fn has_requeueable_rows(&self) -> bool {
         self.rows.iter().any(|r| batch::is_requeueable_status(&r.status))
+    }
+
+    fn start_update_check(&mut self, ctx: egui::Context) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.show_update = true;
+        self.update_checking = true;
+        self.update_confirm_install = false;
+        self.update_release = None;
+        self.update_status = "Checking for updates...".to_string();
+        self.update_checked = crate::update::release_api_url();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::update::check_for_update(env!("CARGO_PKG_VERSION"))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateMsg::Checked {
+                result,
+                checked: crate::update::release_api_url(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_install(&mut self, ctx: egui::Context) {
+        let Some(release) = self.update_release.clone() else { return; };
+        let Some(url) = release.asset.clone() else { return; };
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.update_confirm_install = false;
+        self.update_status = format!("Downloading and installing oopng {}...", release.version);
+        let version = release.version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::update::perform_update(&version, &url)
+                .map(|_| crate::update::install_done_text(&version))
+                .map_err(|e| crate::update::install_failed_text(&e));
+            let _ = tx.send(UpdateMsg::Installed { result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_update_messages(&mut self) {
+        let mut disconnected = false;
+        let mut got_message = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        got_message = true;
+                        match msg {
+                            UpdateMsg::Checked { result, checked } => {
+                                self.update_checking = false;
+                                self.update_checked = checked.clone();
+                                match result {
+                                    Ok(outcome) => {
+                                        self.update_status = crate::update::describe(
+                                            env!("CARGO_PKG_VERSION"),
+                                            &checked,
+                                            &Ok(outcome.clone()),
+                                        );
+                                        match outcome {
+                                            crate::update::Outcome::Available(r) => {
+                                                self.update_release = Some(UpdateReleaseState {
+                                                    version: r.version,
+                                                    download_url: r.download_url,
+                                                    asset: r.asset,
+                                                });
+                                            }
+                                            _ => {
+                                                self.update_release = None;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.update_release = None;
+                                        self.update_status = crate::update::describe_error(
+                                            env!("CARGO_PKG_VERSION"),
+                                            &checked,
+                                            &e,
+                                        );
+                                    }
+                                }
+                            }
+                            UpdateMsg::Installed { result } => {
+                                self.update_installing = false;
+                                match result {
+                                    Ok(msg) => {
+                                        self.update_status = msg;
+                                    }
+                                    Err(err) => {
+                                        self.update_status = err;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            if self.update_checking {
+                self.update_checking = false;
+                self.update_status = "Update check failed: worker disconnected".to_string();
+            }
+            if self.update_installing {
+                self.update_installing = false;
+                self.update_status = "Update failed: worker disconnected".to_string();
+            }
+            self.update_rx = None;
+        } else if got_message && !self.update_checking && !self.update_installing {
+            self.update_rx = None;
+        }
     }
 
     fn start_batch(&mut self, ctx: egui::Context) {
@@ -610,6 +765,7 @@ fn csv_escape(s: &str) -> String {
 impl eframe::App for PngooApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_updates();
+        self.drain_update_messages();
 
         // handle dropped files
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -669,6 +825,9 @@ impl eframe::App for PngooApp {
                         }
                     });
                 });
+                if ui.add_enabled(!self.update_checking && !self.update_installing, egui::Button::new("Check for updates...")).clicked() {
+                    self.start_update_check(ctx.clone());
+                }
                 if ui.button("About").clicked() {
                     self.show_about = !self.show_about;
                 }
@@ -774,6 +933,68 @@ impl eframe::App for PngooApp {
                 ui.colored_label(egui::Color32::RED, err);
             }
         });
+
+        if self.show_update {
+            let mut open = self.show_update;
+            egui::Window::new("Updates")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    ui.label(format!("Current version: v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label("Repository: https://github.com/supertorpe/oopng");
+                    ui.separator();
+                    if self.update_checking {
+                        ui.label("Checking for updates...");
+                    } else if self.update_installing {
+                        ui.label("Installing update...");
+                    }
+                    ui.add(egui::Label::new(self.update_status.clone()).wrap(true));
+                    if !self.update_checked.is_empty() {
+                        ui.add_space(4.0);
+                        ui.small(format!("Checked: {}", self.update_checked));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!self.update_checking && !self.update_installing, egui::Button::new("Check again")).clicked() {
+                            self.start_update_check(ctx.clone());
+                        }
+                        let can_install = self
+                            .update_release
+                            .as_ref()
+                            .is_some_and(|r| r.asset.is_some())
+                            && !self.update_checking
+                            && !self.update_installing;
+                        if ui.add_enabled(can_install, egui::Button::new("Install update")).clicked() {
+                            self.update_confirm_install = true;
+                        }
+                        if let Some(release) = &self.update_release {
+                            ui.hyperlink_to("Open release page", release.download_url.clone());
+                        } else {
+                            ui.hyperlink_to("Open releases", crate::update::latest_release_url());
+                        }
+                    });
+                    if self.update_confirm_install {
+                        if let Some(release) = &self.update_release {
+                            ui.add_space(8.0);
+                            ui.colored_label(egui::Color32::from_rgb(200, 120, 0), crate::update::describe_install_offer(env!("CARGO_PKG_VERSION"), &release.version));
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!self.update_installing, egui::Button::new("Yes, install and replace")).clicked() {
+                                    self.start_update_install(ctx.clone());
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.update_confirm_install = false;
+                                }
+                            });
+                        } else {
+                            self.update_confirm_install = false;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.small("Self-install downloads the matching release asset and replaces the running binary. Restart oopng after a successful install.");
+                });
+            self.show_update = open;
+        }
 
         if self.show_about {
             egui::Window::new("About oopng")

@@ -18,6 +18,7 @@ It uses the [`imagequant`](https://crates.io/crates/imagequant) library (the png
 - Progress/cancel controls, run summary, and aggregate size totals
 - Copy or export a CSV report of the current batch
 - Settings are persisted (`$XDG_CONFIG_HOME/oopng/settings.conf` or `~/.config/oopng/settings.conf`)
+- Manual "Check for updates..." (GitHub releases) with optional in-app self-install for matching release assets
 
 ## Build
 
@@ -48,6 +49,7 @@ Binary: `target/release/oopng`
 - In "Save to folder" mode, "Only save if smaller" controls whether a larger recompressed file is written; in overwrite mode, originals are never replaced by a larger file.
 - Folder scans include PNG files (including symlinked PNG files) but do not follow symlinked directories.
 - Output writes are atomic (temp file + rename), and symlink destinations are refused.
+- Manual update check queries GitHub releases for `supertorpe/oopng`. Self-install downloads the matching release asset and replaces the running binary (requires system `tar` on Unix / `unzip` for Windows zip assets; on Windows replacing a running binary may fail). Restart oopng after a successful install.
 - GUI is built with `eframe`/`egui`; on Linux it needs normal desktop graphics libraries (X11/Wayland/OpenGL), but no GTK/WebKit runtime.
 
 ## Development
