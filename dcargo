@@ -1,0 +1,47 @@
+#!/bin/sh
+# Run cargo inside a pinned container. NEVER invoke a host toolchain.
+# Usage: ./dcargo <cargo args...>
+# Inspired by tvdocker's dcargo script.
+set -eu
+cd "$(dirname "$0")"
+mkdir -p .cache/cargo .cache/rustup
+
+IMAGE=pngoo-rust-dev
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker build -t "$IMAGE" - <<'DOCKER'
+FROM rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libxkbcommon-dev \
+    libxcb-render0-dev \
+    libxcb-shape0-dev \
+    libxcb-xfixes0-dev \
+    libxcb-xkb-dev \
+    libwayland-dev \
+    libx11-dev \
+    libgl1-mesa-dev \
+    && rm -rf /var/lib/apt/lists/*
+DOCKER
+fi
+
+# Copy the image toolchain into the mounted rustup dir ONCE, then
+# components persist across container runs.
+if [ ! -e .cache/rustup/settings.toml ]; then
+    docker run --rm -v "$PWD/.cache/rustup:/copy" "$IMAGE" \
+        sh -c 'cp -a /usr/local/rustup/. /copy/'
+fi
+
+TTY=""
+if [ -t 0 ] && [ -t 1 ]; then
+    TTY="-it -e TERM=${TERM:-xterm-256color}"
+fi
+
+exec docker run --rm \
+    -u "$(id -u):$(id -g)" \
+    $TTY \
+    -v "$PWD:/volume" \
+    -v "$PWD/.cache/cargo:/usr/local/cargo/registry" \
+    -v "$PWD/.cache/rustup:/usr/local/rustup" \
+    -w /volume \
+    "$IMAGE" \
+    cargo "$@"
